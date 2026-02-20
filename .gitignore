@@ -4,7 +4,14 @@ __pycache__/
 build/
 dist/
 wheels/
+lib/
 *.egg-info
 
 # Virtual environments
 .venv
+
+*.csv
+*.json
+*.html
+Makefile
+analysis.ipynb
