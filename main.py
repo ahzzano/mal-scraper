@@ -1,6 +1,8 @@
 import asyncio
 import aiohttp
 
+import random
+
 import pandas as pd
 import json
 
@@ -10,6 +12,7 @@ from bs4.element import Tag, NavigableString
 MAX_CONCURRENT = 3
 DELAY = 0.75
 VISITED = set()
+MAX_TRIES = 5
 ENTRIES = {}
 
 def if_keys(dict, key):
@@ -99,11 +102,32 @@ def extract_field(div):
     return (info_name, values)
 
 async def fetch(session, url, semaphore):
-    async with semaphore:
-        async with session.get(url) as response:
-            html = await response.text()
-            await asyncio.sleep(DELAY)
-            return html
+    attempt = 0
+    backoff = 2
+    while attempt < MAX_TRIES:
+        try:
+            async with semaphore:
+                async with session.get(url, timeout=10) as response:
+                    if response.status in (403, 429):
+                        print('Fetch failed. Restarting...')
+                        raise aiohttp.ClientResponseError(
+                            status=response.status,
+                            request_info=response.request_info,
+                            history=response.history
+                        )
+                    html = await response.text()
+
+                    # polite delay
+                    await asyncio.sleep(random.uniform(0.5, 3))  
+                    return html
+
+        except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
+            attempt += 1
+            wait_time = attempt * backoff
+            await asyncio.sleep(wait_time)
+
+    return None
+
 
 async def get_user_recs(session, url, semaphore):
     html = await fetch(session, url, semaphore)
@@ -123,8 +147,13 @@ async def get_user_recs(session, url, semaphore):
 async def parse_anime(session, url, semaphore, queue):
     id = int(url.split('/')[4])
     html = await fetch(session, url, semaphore)
+
+    if html == None:
+        return None
+
     soup = BeautifulSoup(html, features="html.parser")
     title_bar = soup.find('div', itemprop='name').find('h1')
+
     if title_bar is None:
         print(f'Unknown Title for URL: {url}')
         title_bar = ''
@@ -171,7 +200,8 @@ async def worker(session, semaphore, queue):
             
         ENTRIES[id] = anime
         en_title = anime['Title']
-        print(f'Discovered "{en_title}"')
+        l = len(ENTRIES)
+        print(f'[{l}] Discovered "{en_title}"')
 
         for recos in anime['Recommended']:
             await queue.put((recos['url'], recos['id']))
@@ -180,7 +210,7 @@ async def worker(session, semaphore, queue):
 
 
 async def main():
-    queue = asyncio.Queue()
+    queue = asyncio.Queue(maxsize=50)
     await queue.put(('https://myanimelist.net/anime/37987/Violet_Evergarden_Movie'  , 37987))
     await queue.put(('https://myanimelist.net/anime/5081/Bakemonogatari'            , 5081))
     semaphore = asyncio.Semaphore(MAX_CONCURRENT)
